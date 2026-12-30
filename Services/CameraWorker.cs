@@ -16,6 +16,8 @@ public sealed class CameraWorker : IDisposable
     private readonly DemoSceneRenderer _demoRenderer;
     private readonly int _seedOffset;
 
+    private readonly object _lifecycleLock = new();
+    private static readonly object FfmpegEnvLock = new();
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
 
@@ -30,7 +32,8 @@ public sealed class CameraWorker : IDisposable
         ConfigStore configStore,
         ScheduleService scheduleService,
         VehicleDetector detector,
-        DatabaseService db)
+        DatabaseService db,
+        LicensePlateService plateService)
     {
         _config = config;
         _detConfig = configStore.Get().Detection;
@@ -39,7 +42,7 @@ public sealed class CameraWorker : IDisposable
         _scheduleService = scheduleService;
         _detector = detector;
         _db = db;
-        _tracker = new VehicleTracker(config.Id, config.Name, db);
+        _tracker = new VehicleTracker(config.Id, config.Name, db, plateService);
         _motionDetector = new MotionVehicleDetector();
         _demoRenderer = new DemoSceneRenderer(config.Name, seedOffset);
         _status = new CameraStatusDto
@@ -57,20 +60,40 @@ public sealed class CameraWorker : IDisposable
 
     public string CameraId => _config.Id;
 
+    public bool NeedsRestartFor(CameraConfig next)
+    {
+        var cur = _config;
+        return !string.Equals(cur.SourceType, next.SourceType, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals((cur.SourceUrl ?? "").Trim(), (next.SourceUrl ?? "").Trim(), StringComparison.Ordinal)
+            || cur.UseTcpForRtsp != next.UseTcpForRtsp
+            || cur.Enabled != next.Enabled;
+    }
+
     public void Start()
     {
-        Stop();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
-        _loopTask = Task.Run(() => RunLoopAsync(ct), ct);
+        lock (_lifecycleLock)
+        {
+            StopInternal();
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            _loopTask = Task.Run(() => RunLoopAsync(ct), ct);
+        }
     }
 
     public void Stop()
     {
+        lock (_lifecycleLock)
+        {
+            StopInternal();
+        }
+    }
+
+    private void StopInternal()
+    {
         if (_cts != null)
         {
             _cts.Cancel();
-            try { _loopTask?.Wait(2500); } catch { }
+            try { _loopTask?.Wait(6000); } catch { }
             _cts.Dispose();
             _cts = null;
             _loopTask = null;
@@ -131,8 +154,8 @@ public sealed class CameraWorker : IDisposable
     {
         VideoCapture? capture = null;
         int backoffSec = 2;
-        var lastDetectAt = DateTime.MinValue;
-        var fpsWindowStart = DateTime.UtcNow;
+        long lastDetectTick = 0;
+        var fpsWindowStart = Environment.TickCount64;
         int fpsFrames = 0;
         double measuredFps = 0;
         List<DetectedBox> lastBoxes = [];
@@ -229,9 +252,10 @@ public sealed class CameraWorker : IDisposable
 
                     using (rawFrame)
                     {
-                        // Run detection at configured low FPS (2 FPS default -> low CPU on 4 cores)
+                        // Run detection at configured low FPS using monotonic ticks (immune to NTP clock jumps)
                         var now = DateTime.Now;
-                        var detectIntervalMs = 1000.0 / Math.Clamp(detCfg.DetectionFps, 0.5, 8.0);
+                        var tickNow = Environment.TickCount64;
+                        var detectIntervalMs = 1000.0 / Math.Clamp(detCfg.DetectionFps, 0.1, 8.0);
                         var engineName = _detector.ResolveEngine(detCfg.DetectorMode);
                         List<ActiveTrackDto> activeTracks = _tracker.HasActiveTracks
                             ? GetStatus().ActiveTracks
@@ -241,14 +265,13 @@ public sealed class CameraWorker : IDisposable
                         if (!sched.IsCapturing)
                         {
                             if (_tracker.HasActiveTracks)
-                                _tracker.CloseAllTracks("Schedule ended (22:00)");
+                                _tracker.CloseAllTracks($"Schedule ended ({sched.EndTime})");
                             lastBoxes = [];
                             activeTracks = [];
                         }
-                        else if ((now - lastDetectAt).TotalMilliseconds >= detectIntervalMs)
+                        else if (lastDetectTick == 0 || (tickNow - lastDetectTick) >= detectIntervalMs)
                         {
-                            lastDetectAt = now;
-                            lastBoxes = detCfg.DetectorMode switch
+                            List<DetectedBox>? maybeBoxes = detCfg.DetectorMode switch
                             {
                                 "motion" => _motionDetector.Detect(rawFrame, detCfg.MinBoxAreaRatio, _tracker.HasActiveTracks),
                                 "yolo" => _detector.HasYoloModel
@@ -259,8 +282,18 @@ public sealed class CameraWorker : IDisposable
                                     : _motionDetector.Detect(rawFrame, detCfg.MinBoxAreaRatio, _tracker.HasActiveTracks)
                             };
 
-                            // Update tracker using a clean copy so saved snapshots don't get HUD overlays baked in
-                            (activeTracks, inRoi) = _tracker.Update(rawFrame, lastBoxes, camCfg.Roi, detCfg, now, true);
+                            if (maybeBoxes != null)
+                            {
+                                lastDetectTick = tickNow;
+                                lastBoxes = maybeBoxes;
+                                // Update tracker using a clean copy so saved snapshots don't get HUD overlays baked in
+                                (activeTracks, inRoi) = _tracker.Update(rawFrame, lastBoxes, camCfg.Roi, detCfg, now, true);
+                            }
+                            else
+                            {
+                                // Detector busy with another camera: keep UI responsive & retry next loop
+                                activeTracks = GetStatus().ActiveTracks;
+                            }
                         }
                         else
                         {
@@ -277,12 +310,12 @@ public sealed class CameraWorker : IDisposable
 
                         var jpg = preview.ToBytes(".jpg", new ImageEncodingParam(ImwriteFlags.JpegQuality, 76));
                         fpsFrames++;
-                        var secElapsed = (DateTime.UtcNow - fpsWindowStart).TotalSeconds;
+                        var secElapsed = (Environment.TickCount64 - fpsWindowStart) / 1000.0;
                         if (secElapsed >= 2.0)
                         {
                             measuredFps = Math.Round(fpsFrames / secElapsed, 1);
                             fpsFrames = 0;
-                            fpsWindowStart = DateTime.UtcNow;
+                            fpsWindowStart = Environment.TickCount64;
                         }
 
                         var state = !sched.IsCapturing
@@ -340,12 +373,19 @@ public sealed class CameraWorker : IDisposable
             return cap;
         }
 
-        if (cfg.SourceType == "rtsp" && cfg.UseTcpForRtsp)
+        if (cfg.SourceType == "rtsp")
         {
-            // Forces RTSP over TCP with low-delay buffering for real-time Wi-Fi streams
-            Environment.SetEnvironmentVariable(
-                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-                "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;5000000");
+            lock (FfmpegEnvLock)
+            {
+                // Serialize global FFmpeg env var mutation across concurrent camera reconnects
+                var transport = cfg.UseTcpForRtsp ? "tcp" : "udp";
+                Environment.SetEnvironmentVariable(
+                    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                    $"rtsp_transport;{transport}|fflags;nobuffer|flags;low_delay|stimeout;5000000");
+                var rtspCap = new VideoCapture(cfg.SourceUrl.Trim(), VideoCaptureAPIs.FFMPEG);
+                rtspCap.Set(VideoCaptureProperties.BufferSize, 1);
+                return rtspCap;
+            }
         }
 
         var vcap = new VideoCapture(cfg.SourceUrl.Trim(), VideoCaptureAPIs.FFMPEG);

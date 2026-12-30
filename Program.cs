@@ -35,6 +35,7 @@ static WebApplication BuildWebApp(string[] args)
     builder.Services.AddSingleton<ScheduleService>();
     builder.Services.AddSingleton<DatabaseService>();
     builder.Services.AddSingleton<VehicleDetector>();
+    builder.Services.AddSingleton<LicensePlateService>();
     builder.Services.AddSingleton<NetworkScanner>();
     builder.Services.AddSingleton<CameraManager>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<CameraManager>());
@@ -63,6 +64,7 @@ static WebApplication BuildWebApp(string[] args)
         ScheduleService scheduleService,
         CameraManager cameraManager,
         VehicleDetector detector,
+        LicensePlateService plateService,
         DatabaseService db) =>
     {
         var cfg = configStore.Get();
@@ -73,6 +75,7 @@ static WebApplication BuildWebApp(string[] args)
             cameras = cameraManager.GetStatuses(),
             summary = db.GetSummary(today),
             detector = detector.GetStatus(cfg.Detection.DetectorMode),
+            plateDetector = plateService.GetStatus(cfg.Detection.EnablePlateOcr),
             lanUrls = NetworkScanner.GetLocalLanAddresses().Select(ip => $"http://{ip}:5050").ToList(),
             serverTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             dataRoot = AppPaths.UserRoot
@@ -179,6 +182,67 @@ static WebApplication BuildWebApp(string[] args)
         return ok ? Results.Ok(new { ok = true }) : Results.NotFound();
     });
 
+    app.MapPut("/api/visits/{id:long}/plate", (long id, PlateRequest req, DatabaseService db) =>
+    {
+        var ok = db.UpdatePlate(id, req.LicensePlate ?? "");
+        return ok ? Results.Ok(new { ok = true, licensePlate = (req.LicensePlate ?? "").Trim().ToUpperInvariant() }) : Results.NotFound();
+    });
+
+    app.MapPost("/api/visits/{id:long}/reread-plate", (long id, DatabaseService db, LicensePlateService plateService) =>
+    {
+        var visit = db.GetVisitById(id);
+        if (visit == null) return Results.NotFound();
+        var cropAbs = db.ResolveCaptureAbsolutePath(visit.CropPhotoPath);
+        if (cropAbs == null || !File.Exists(cropAbs))
+            return Results.BadRequest(new { error = "Saved vehicle crop photo not found." });
+
+        using var crop = OpenCvSharp.Cv2.ImRead(cropAbs);
+        if (crop.Empty())
+            return Results.BadRequest(new { error = "Could not load vehicle crop photo." });
+
+        var plateFileAbs = cropAbs.Replace("_crop.jpg", "_plate.jpg", StringComparison.OrdinalIgnoreCase);
+        var plateUrl = visit.CropPhotoPath.Replace("_crop.jpg", "_plate.jpg", StringComparison.OrdinalIgnoreCase);
+        if (plateFileAbs == cropAbs)
+        {
+            plateFileAbs = Path.ChangeExtension(cropAbs, null) + "_plate.jpg";
+            plateUrl = visit.CropPhotoPath + "_plate.jpg";
+        }
+
+        var result = plateService.CaptureAndRead(crop, plateFileAbs, plateUrl);
+        db.UpdatePlate(id, result.PlateText, result.Confidence, string.IsNullOrEmpty(result.PlatePhotoUrl) ? null : result.PlatePhotoUrl);
+        return Results.Ok(new
+        {
+            ok = true,
+            licensePlate = result.PlateText,
+            plateConfidence = result.Confidence,
+            platePhotoPath = string.IsNullOrEmpty(result.PlatePhotoUrl) ? visit.PlatePhotoPath : result.PlatePhotoUrl
+        });
+    });
+
+    app.MapPost("/api/plate-model/upload", async (HttpRequest request, LicensePlateService plateService, ConfigStore configStore, CancellationToken ct) =>
+    {
+        if (!request.HasFormContentType)
+            return Results.BadRequest(new { error = "Expected multipart/form-data file upload" });
+
+        var form = await request.ReadFormAsync(ct);
+        var file = form.Files.GetFile("model");
+        if (file == null || file.Length == 0)
+            return Results.BadRequest(new { error = "No file uploaded" });
+
+        await using var stream = file.OpenReadStream();
+        var (ok, message) = await plateService.SaveUploadedModelAsync(stream, ct);
+        var status = plateService.GetStatus(configStore.Get().Detection.EnablePlateOcr);
+        return ok
+            ? Results.Ok(new { ok = true, message, plateDetector = status })
+            : Results.BadRequest(new { ok = false, message, plateDetector = status });
+    }).DisableAntiforgery();
+
+    app.MapPost("/api/plate-model/reload", (LicensePlateService plateService, ConfigStore configStore) =>
+    {
+        plateService.TryLoadModel();
+        return Results.Ok(plateService.GetStatus(configStore.Get().Detection.EnablePlateOcr));
+    });
+
     app.MapDelete("/api/visits/{id:long}", (long id, DatabaseService db) =>
     {
         var ok = db.DeleteVisit(id);
@@ -259,3 +323,4 @@ static WebApplication BuildWebApp(string[] args)
 
 public sealed record OverrideRequest(bool Enabled);
 public sealed record NotesRequest(string? Notes);
+public sealed record PlateRequest(string? LicensePlate);

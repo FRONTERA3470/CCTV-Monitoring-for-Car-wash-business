@@ -1,6 +1,6 @@
 ; CarWash Monitor — Inno Setup 6 Installer Script
 #define MyAppName "CarWash Monitor"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "CarWash Monitor"
 #define MyAppExeName "CarWashMonitor.exe"
 
@@ -32,12 +32,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Start CarWash Monitor automatically with Windows (minimized to tray)"; GroupDescription: "Startup:"
 
 [Files]
-Source: "app\*"; DestDir: "{app}"; Excludes: "data\*,models\yolov8n.onnx,captures\*,webview2\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "app\*"; DestDir: "{app}"; Excludes: "data\*,models\*.onnx,captures\*,webview2\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "app\data\config.json"; DestDir: "{localappdata}\CarWashMonitor\data"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "app\models\yolov8n.onnx"; DestDir: "{localappdata}\CarWashMonitor\models"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "app\models\plate_detector.onnx"; DestDir: "{localappdata}\CarWashMonitor\models"; Flags: onlyifdoesntexist uninsneveruninstall
 ; Keep clean seed copies inside app folder in case another Windows user launches it
 Source: "app\data\config.json"; DestDir: "{app}\data"; Flags: ignoreversion
 Source: "app\models\yolov8n.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "app\models\plate_detector.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"

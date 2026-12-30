@@ -35,6 +35,7 @@ public sealed class DatabaseService
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
                 CREATE TABLE IF NOT EXISTS visits (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     camera_id TEXT NOT NULL,
@@ -47,12 +48,20 @@ public sealed class DatabaseService
                     status TEXT NOT NULL DEFAULT 'standing',
                     full_photo_path TEXT NOT NULL DEFAULT '',
                     crop_photo_path TEXT NOT NULL DEFAULT '',
+                    plate_photo_path TEXT NOT NULL DEFAULT '',
+                    license_plate TEXT NOT NULL DEFAULT '',
+                    plate_confidence REAL NOT NULL DEFAULT 0,
                     notes TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_visits_entry_time ON visits(entry_time DESC);
                 CREATE INDEX IF NOT EXISTS idx_visits_camera_status ON visits(camera_id, status);
                 """;
             cmd.ExecuteNonQuery();
+
+            // Safe auto-migration for existing carwash.db databases created before number plate support
+            EnsureColumn(conn, "visits", "plate_photo_path", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumn(conn, "visits", "license_plate", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumn(conn, "visits", "plate_confidence", "REAL NOT NULL DEFAULT 0");
 
             // Mark any stale 'standing' rows from a previous crash/restart as completed
             using var cleanup = conn.CreateCommand();
@@ -67,10 +76,28 @@ public sealed class DatabaseService
         }
     }
 
+    private static void EnsureColumn(SqliteConnection conn, string table, string column, string definition)
+    {
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = $"PRAGMA table_info({table});";
+        using var reader = pragma.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
+        alter.ExecuteNonQuery();
+    }
+
     private SqliteConnection Open()
     {
         var conn = new SqliteConnection(_connectionString);
         conn.Open();
+        using var busy = conn.CreateCommand();
+        busy.CommandText = "PRAGMA busy_timeout = 5000;";
+        busy.ExecuteNonQuery();
         return conn;
     }
 
@@ -84,11 +111,13 @@ public sealed class DatabaseService
                 INSERT INTO visits (
                     camera_id, camera_name, vehicle_type, confidence,
                     entry_time, exit_time, dwell_seconds, status,
-                    full_photo_path, crop_photo_path, notes
+                    full_photo_path, crop_photo_path, plate_photo_path,
+                    license_plate, plate_confidence, notes
                 ) VALUES (
                     $camId, $camName, $type, $conf,
                     $entry, $exit, $dwell, $status,
-                    $full, $crop, $notes
+                    $full, $crop, $platePhoto,
+                    $plate, $plateConf, $notes
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -102,6 +131,9 @@ public sealed class DatabaseService
             cmd.Parameters.AddWithValue("$status", visit.Status);
             cmd.Parameters.AddWithValue("$full", visit.FullPhotoPath);
             cmd.Parameters.AddWithValue("$crop", visit.CropPhotoPath);
+            cmd.Parameters.AddWithValue("$platePhoto", visit.PlatePhotoPath);
+            cmd.Parameters.AddWithValue("$plate", visit.LicensePlate);
+            cmd.Parameters.AddWithValue("$plateConf", visit.PlateConfidence);
             cmd.Parameters.AddWithValue("$notes", visit.Notes);
             return Convert.ToInt64(cmd.ExecuteScalar());
         }
@@ -109,7 +141,8 @@ public sealed class DatabaseService
 
     public void UpdateVisitProgress(
         long id, int dwellSeconds, string? fullPhotoPath = null, string? cropPhotoPath = null,
-        string? vehicleType = null, double? confidence = null)
+        string? vehicleType = null, double? confidence = null,
+        string? platePhotoPath = null, string? licensePlate = null, double? plateConfidence = null)
     {
         lock (_writeLock)
         {
@@ -129,6 +162,21 @@ public sealed class DatabaseService
                 sets.Add("crop_photo_path = $crop");
                 cmd.Parameters.AddWithValue("$crop", cropPhotoPath);
             }
+            if (platePhotoPath != null)
+            {
+                sets.Add("plate_photo_path = $platePhoto");
+                cmd.Parameters.AddWithValue("$platePhoto", platePhotoPath);
+            }
+            if (licensePlate != null)
+            {
+                sets.Add("license_plate = $plate");
+                cmd.Parameters.AddWithValue("$plate", licensePlate);
+            }
+            if (plateConfidence != null)
+            {
+                sets.Add("plate_confidence = $plateConf");
+                cmd.Parameters.AddWithValue("$plateConf", plateConfidence.Value);
+            }
             if (vehicleType != null)
             {
                 sets.Add("vehicle_type = $type");
@@ -142,6 +190,66 @@ public sealed class DatabaseService
 
             cmd.CommandText = $"UPDATE visits SET {string.Join(", ", sets)} WHERE id = $id;";
             cmd.ExecuteNonQuery();
+        }
+    }
+
+    public bool UpdatePlate(long id, string licensePlate, double? plateConfidence = null, string? platePhotoPath = null)
+    {
+        lock (_writeLock)
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            var sets = new List<string> { "license_plate = $plate" };
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$plate", licensePlate.Trim().ToUpperInvariant());
+            if (plateConfidence.HasValue)
+            {
+                sets.Add("plate_confidence = $conf");
+                cmd.Parameters.AddWithValue("$conf", plateConfidence.Value);
+            }
+            if (platePhotoPath != null)
+            {
+                sets.Add("plate_photo_path = $photo");
+                cmd.Parameters.AddWithValue("$photo", platePhotoPath);
+            }
+            cmd.CommandText = $"UPDATE visits SET {string.Join(", ", sets)} WHERE id = $id;";
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public VehicleVisit? GetVisitById(long id)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, camera_id, camera_name, vehicle_type, confidence,
+                   entry_time, exit_time, dwell_seconds, status,
+                   full_photo_path, crop_photo_path, plate_photo_path,
+                   license_plate, plate_confidence, notes
+            FROM visits
+            WHERE id = $id
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadVisit(reader) : null;
+    }
+
+    public string? ResolveCaptureAbsolutePath(string? relativeUrl)
+    {
+        if (string.IsNullOrWhiteSpace(relativeUrl)) return null;
+        try
+        {
+            var rel = relativeUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+            if (rel.StartsWith("captures" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                rel = rel[("captures" + Path.DirectorySeparatorChar).Length..];
+            var fullPath = Path.GetFullPath(Path.Combine(CapturesRoot, rel));
+            var rootPath = Path.GetFullPath(CapturesRoot) + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(rootPath, StringComparison.OrdinalIgnoreCase) ? fullPath : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -189,8 +297,12 @@ public sealed class DatabaseService
         var clauses = new List<string>();
         if (!string.IsNullOrWhiteSpace(date) && !string.Equals(date, "all", StringComparison.OrdinalIgnoreCase))
         {
+            var trimmedDate = date.Trim();
+            // Reject wildcard date inputs so callers cannot bypass date filtering with '%' or '_'
+            if (!System.Text.RegularExpressions.Regex.IsMatch(trimmedDate, @"^\d{4}-\d{2}-\d{2}$"))
+                return results;
             clauses.Add("entry_time LIKE $datePrefix");
-            cmd.Parameters.AddWithValue("$datePrefix", date.Trim() + "%");
+            cmd.Parameters.AddWithValue("$datePrefix", trimmedDate + "%");
         }
         if (!string.IsNullOrWhiteSpace(cameraId) && !string.Equals(cameraId, "all", StringComparison.OrdinalIgnoreCase))
         {
@@ -199,16 +311,18 @@ public sealed class DatabaseService
         }
         if (!string.IsNullOrWhiteSpace(search))
         {
-            clauses.Add("(vehicle_type LIKE $q OR camera_name LIKE $q OR notes LIKE $q OR entry_time LIKE $q)");
-            cmd.Parameters.AddWithValue("$q", "%" + search.Trim() + "%");
+            var escaped = search.Trim().Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+            clauses.Add("(license_plate LIKE $q ESCAPE '\\' OR vehicle_type LIKE $q ESCAPE '\\' OR camera_name LIKE $q ESCAPE '\\' OR notes LIKE $q ESCAPE '\\' OR entry_time LIKE $q ESCAPE '\\')");
+            cmd.Parameters.AddWithValue("$q", "%" + escaped + "%");
         }
 
         var where = clauses.Count > 0 ? "WHERE " + string.Join(" AND ", clauses) : "";
-        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 2000));
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 20000));
         cmd.CommandText = $"""
             SELECT id, camera_id, camera_name, vehicle_type, confidence,
                    entry_time, exit_time, dwell_seconds, status,
-                   full_photo_path, crop_photo_path, notes
+                   full_photo_path, crop_photo_path, plate_photo_path,
+                   license_plate, plate_confidence, notes
             FROM visits
             {where}
             ORDER BY entry_time DESC, id DESC
@@ -217,25 +331,28 @@ public sealed class DatabaseService
 
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
-        {
-            results.Add(new VehicleVisit
-            {
-                Id = reader.GetInt64(0),
-                CameraId = reader.GetString(1),
-                CameraName = reader.GetString(2),
-                VehicleType = reader.GetString(3),
-                Confidence = reader.GetDouble(4),
-                EntryTime = reader.GetString(5),
-                ExitTime = reader.IsDBNull(6) ? null : reader.GetString(6),
-                DwellSeconds = reader.GetInt32(7),
-                Status = reader.GetString(8),
-                FullPhotoPath = reader.GetString(9),
-                CropPhotoPath = reader.GetString(10),
-                Notes = reader.GetString(11)
-            });
-        }
+            results.Add(ReadVisit(reader));
         return results;
     }
+
+    private static VehicleVisit ReadVisit(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetInt64(0),
+        CameraId = reader.GetString(1),
+        CameraName = reader.GetString(2),
+        VehicleType = reader.GetString(3),
+        Confidence = reader.GetDouble(4),
+        EntryTime = reader.GetString(5),
+        ExitTime = reader.IsDBNull(6) ? null : reader.GetString(6),
+        DwellSeconds = reader.GetInt32(7),
+        Status = reader.GetString(8),
+        FullPhotoPath = reader.GetString(9),
+        CropPhotoPath = reader.GetString(10),
+        PlatePhotoPath = reader.GetString(11),
+        LicensePlate = reader.GetString(12),
+        PlateConfidence = reader.GetDouble(13),
+        Notes = reader.GetString(14)
+    };
 
     public DashboardSummaryDto GetSummary(string date)
     {
@@ -262,19 +379,21 @@ public sealed class DatabaseService
     {
         string? full = null;
         string? crop = null;
+        string? plate = null;
         int affected;
         lock (_writeLock)
         {
             using var conn = Open();
             using (var fetch = conn.CreateCommand())
             {
-                fetch.CommandText = "SELECT full_photo_path, crop_photo_path FROM visits WHERE id = $id;";
+                fetch.CommandText = "SELECT full_photo_path, crop_photo_path, plate_photo_path FROM visits WHERE id = $id;";
                 fetch.Parameters.AddWithValue("$id", id);
                 using var r = fetch.ExecuteReader();
                 if (r.Read())
                 {
                     full = r.GetString(0);
                     crop = r.GetString(1);
+                    plate = r.GetString(2);
                 }
             }
 
@@ -286,19 +405,22 @@ public sealed class DatabaseService
 
         TryDeletePhoto(full);
         TryDeletePhoto(crop);
+        TryDeletePhoto(plate);
         return affected > 0;
     }
 
     public string ExportCsv(string? date = null, string? cameraId = null)
     {
-        var rows = QueryVisits(date: date, cameraId: cameraId, limit: 5000);
+        var rows = QueryVisits(date: date, cameraId: cameraId, limit: 20000);
         var sb = new StringBuilder();
-        sb.AppendLine("ID,Camera,Vehicle Type,Confidence,Entry Time,Exit Time,Standing Duration (sec),Standing Duration,Status,Full Photo,Crop Photo,Notes");
+        sb.AppendLine("ID,Camera,Vehicle Type,Number Plate,Plate Confidence,Vehicle Confidence,Entry Time,Exit Time,Standing Duration (sec),Standing Duration,Status,Full Photo,Crop Photo,Plate Photo,Notes");
         foreach (var r in rows)
         {
             sb.Append(r.Id).Append(',');
             sb.Append(Csv(r.CameraName)).Append(',');
             sb.Append(Csv(r.VehicleType)).Append(',');
+            sb.Append(Csv(r.LicensePlate)).Append(',');
+            sb.Append((r.PlateConfidence * 100).ToString("0.0")).Append("%,");
             sb.Append((r.Confidence * 100).ToString("0.0")).Append("%,");
             sb.Append(Csv(r.EntryTime)).Append(',');
             sb.Append(Csv(r.ExitTime ?? "")).Append(',');
@@ -307,6 +429,7 @@ public sealed class DatabaseService
             sb.Append(Csv(r.Status)).Append(',');
             sb.Append(Csv(r.FullPhotoPath)).Append(',');
             sb.Append(Csv(r.CropPhotoPath)).Append(',');
+            sb.Append(Csv(r.PlatePhotoPath)).Append(',');
             sb.AppendLine(Csv(r.Notes));
         }
         return sb.ToString();
@@ -345,6 +468,9 @@ public sealed class DatabaseService
 
     private static string Csv(string value)
     {
+        // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
+        if (value.Length > 0 && (value[0] is '=' or '+' or '-' or '@' or '\t' or '\r'))
+            value = "'" + value;
         if (value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r'))
             return "\"" + value.Replace("\"", "\"\"") + "\"";
         return value;

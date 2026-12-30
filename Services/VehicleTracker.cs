@@ -13,6 +13,8 @@ public sealed class VehicleTracker
     private readonly string _cameraId;
     private string _cameraName;
     private readonly DatabaseService _db;
+    private readonly LicensePlateService _plateService;
+    private readonly object _trackerLock = new();
     private readonly List<TrackState> _tracks = [];
     private int _nextTrackId = 1;
 
@@ -32,19 +34,26 @@ public sealed class VehicleTracker
         public int MissedFrames { get; set; }
         public string FullPhotoUrl { get; set; } = "";
         public string CropPhotoUrl { get; set; } = "";
+        public string PlatePhotoUrl { get; set; } = "";
+        public string LicensePlate { get; set; } = "";
+        public double PlateConfidence { get; set; }
         public int DwellSeconds => Math.Max(0, (int)Math.Round((LastSeen - FirstSeen).TotalSeconds));
     }
 
-    public VehicleTracker(string cameraId, string cameraName, DatabaseService db)
+    public VehicleTracker(string cameraId, string cameraName, DatabaseService db, LicensePlateService plateService)
     {
         _cameraId = cameraId;
         _cameraName = cameraName;
         _db = db;
+        _plateService = plateService;
     }
 
     public void UpdateCameraName(string name) => _cameraName = name;
 
-    public bool HasActiveTracks => _tracks.Count > 0;
+    public bool HasActiveTracks
+    {
+        get { lock (_trackerLock) return _tracks.Count > 0; }
+    }
 
     public (List<ActiveTrackDto> Active, int TotalInRoi) Update(
         Mat frame,
@@ -54,11 +63,13 @@ public sealed class VehicleTracker
         DateTime now,
         bool isCapturing)
     {
-        if (!isCapturing)
+        lock (_trackerLock)
         {
-            CloseAllTracks("Schedule ended");
-            return ([], 0);
-        }
+            if (!isCapturing)
+            {
+                CloseAllTracksLocked("Schedule ended");
+                return ([], 0);
+            }
 
         var filtered = detections.Where(d => IsInsideRoi(d, frame.Width, frame.Height, roi)).ToList();
         var matchedTracks = new HashSet<int>();
@@ -99,32 +110,51 @@ public sealed class VehicleTracker
 
             if (!t.Confirmed && (now - t.FirstSeen).TotalSeconds >= detCfg.MinDwellSeconds)
             {
-                ConfirmTrack(t, frame, now);
+                ConfirmTrack(t, frame, now, detCfg.EnablePlateOcr);
             }
             else if (t.Confirmed && t.VisitId.HasValue)
             {
                 // Upgrade photo if vehicle moved more clearly into bay within first 30s
                 string? newFull = null;
                 string? newCrop = null;
+                string? newPlatePhoto = null;
+                string? newPlateText = null;
+                double? newPlateConf = null;
                 if ((now - t.FirstSeen).TotalSeconds <= 30 &&
                     (now - t.LastPhotoUpgrade).TotalSeconds >= 4 &&
                     d.Area > t.BestArea * 1.18)
                 {
                     var oldFull = t.FullPhotoUrl;
                     var oldCrop = t.CropPhotoUrl;
-                    (newFull, newCrop) = SaveSnapshots(frame, t, now);
+                    var oldPlate = t.PlatePhotoUrl;
+                    (newFull, newCrop, var pUrl, var pText, var pConf) = SaveSnapshots(frame, t, now, detCfg.EnablePlateOcr);
                     t.FullPhotoUrl = newFull;
                     t.CropPhotoUrl = newCrop;
                     t.BestArea = d.Area;
                     t.LastPhotoUpgrade = now;
                     DeleteRelativeCapture(oldFull);
                     DeleteRelativeCapture(oldCrop);
+                    if (!string.IsNullOrEmpty(pText) || (string.IsNullOrEmpty(t.PlatePhotoUrl) && !string.IsNullOrEmpty(pUrl)))
+                    {
+                        if (!string.IsNullOrEmpty(oldPlate) && oldPlate != pUrl) DeleteRelativeCapture(oldPlate);
+                        t.PlatePhotoUrl = pUrl;
+                        t.LicensePlate = string.IsNullOrEmpty(pText) ? t.LicensePlate : pText;
+                        t.PlateConfidence = pConf;
+                        newPlatePhoto = pUrl;
+                        newPlateText = t.LicensePlate;
+                        newPlateConf = pConf;
+                    }
+                    else if (!string.IsNullOrEmpty(pUrl))
+                    {
+                        DeleteRelativeCapture(pUrl);
+                    }
                 }
 
                 if (newFull != null || (now - t.LastDbSync).TotalSeconds >= 4)
                 {
                     _db.UpdateVisitProgress(
-                        t.VisitId.Value, t.DwellSeconds, newFull, newCrop, t.Label, t.BestConfidence);
+                        t.VisitId.Value, t.DwellSeconds, newFull, newCrop, t.Label, t.BestConfidence,
+                        newPlatePhoto, newPlateText, newPlateConf);
                     t.LastDbSync = now;
                 }
             }
@@ -177,9 +207,18 @@ public sealed class VehicleTracker
         }).ToList();
 
         return (dtos, filtered.Count);
+        }
     }
 
     public void DrawOverlay(Mat frame, RoiZone roi, bool isCapturing, string scheduleBanner)
+    {
+        lock (_trackerLock)
+        {
+            DrawOverlayLocked(frame, roi, isCapturing, scheduleBanner);
+        }
+    }
+
+    private void DrawOverlayLocked(Mat frame, RoiZone roi, bool isCapturing, string scheduleBanner)
     {
         // Use BGR order for yellow Wash Bay zone rectangle
         if (roi.Enabled)
@@ -198,15 +237,19 @@ public sealed class VehicleTracker
         {
             if (t.MissedFrames > 2) continue;
             var color = t.Confirmed ? new Scalar(34, 197, 94) : new Scalar(59, 130, 246);
-            var rect = new Rect(t.Box.X, t.Box.Y, t.Box.Width, t.Box.Height);
+            var rx = Math.Clamp(t.Box.X, 0, Math.Max(0, frame.Width - 1));
+            var ry = Math.Clamp(t.Box.Y, 0, Math.Max(0, frame.Height - 1));
+            var rw = Math.Clamp(t.Box.Width, 1, Math.Max(1, frame.Width - rx));
+            var rh = Math.Clamp(t.Box.Height, 1, Math.Max(1, frame.Height - ry));
+            var rect = new Rect(rx, ry, rw, rh);
             Cv2.Rectangle(frame, rect, color, 2);
 
             var status = t.Confirmed ? "CAPTURED" : "WAITING";
             var text = $"{t.Label} #{t.TrackId}  {DatabaseService.FormatDuration(t.DwellSeconds)}  [{status}]";
             var textSize = Cv2.GetTextSize(text, HersheyFonts.HersheySimplex, 0.5, 1, out _);
-            var labelY = Math.Max(textSize.Height + 10, t.Box.Y);
-            var bgRect = new Rect(t.Box.X, labelY - textSize.Height - 10,
-                Math.Min(frame.Width - t.Box.X, textSize.Width + 12), textSize.Height + 10);
+            var labelY = Math.Max(textSize.Height + 10, ry);
+            var bgRect = new Rect(rx, labelY - textSize.Height - 10,
+                Math.Min(frame.Width - rx, textSize.Width + 12), textSize.Height + 10);
             Cv2.Rectangle(frame, bgRect, color, -1);
             Cv2.PutText(frame, text, new Point(bgRect.X + 6, bgRect.Y + bgRect.Height - 5),
                 HersheyFonts.HersheySimplex, 0.5, new Scalar(15, 23, 42), 1, LineTypes.AntiAlias);
@@ -226,6 +269,14 @@ public sealed class VehicleTracker
 
     public void CloseAllTracks(string note)
     {
+        lock (_trackerLock)
+        {
+            CloseAllTracksLocked(note);
+        }
+    }
+
+    private void CloseAllTracksLocked(string note)
+    {
         foreach (var t in _tracks)
         {
             if (t.Confirmed && t.VisitId.HasValue)
@@ -236,11 +287,14 @@ public sealed class VehicleTracker
         _tracks.Clear();
     }
 
-    private void ConfirmTrack(TrackState t, Mat frame, DateTime now)
+    private void ConfirmTrack(TrackState t, Mat frame, DateTime now, bool enablePlateOcr)
     {
-        var (fullUrl, cropUrl) = SaveSnapshots(frame, t, now);
+        var (fullUrl, cropUrl, plateUrl, plateText, plateConf) = SaveSnapshots(frame, t, now, enablePlateOcr);
         t.FullPhotoUrl = fullUrl;
         t.CropPhotoUrl = cropUrl;
+        t.PlatePhotoUrl = plateUrl;
+        t.LicensePlate = plateText;
+        t.PlateConfidence = plateConf;
         t.BestArea = t.Box.Area;
         t.LastPhotoUpgrade = now;
         t.LastDbSync = now;
@@ -256,12 +310,16 @@ public sealed class VehicleTracker
             DwellSeconds = t.DwellSeconds,
             Status = "standing",
             FullPhotoPath = fullUrl,
-            CropPhotoPath = cropUrl
+            CropPhotoPath = cropUrl,
+            PlatePhotoPath = plateUrl,
+            LicensePlate = plateText,
+            PlateConfidence = plateConf
         };
         t.VisitId = _db.InsertVisit(visit);
     }
 
-    private (string fullUrl, string cropUrl) SaveSnapshots(Mat frame, TrackState t, DateTime now)
+    private (string fullUrl, string cropUrl, string plateUrl, string plateText, double plateConf) SaveSnapshots(
+        Mat frame, TrackState t, DateTime now, bool enablePlateOcr)
     {
         var dateFolder = now.ToString("yyyy-MM-dd");
         var dir = Path.Combine(_db.CapturesRoot, dateFolder);
@@ -270,33 +328,53 @@ public sealed class VehicleTracker
         var fileBase = $"{_cameraId}_{now:yyyyMMdd_HHmmss}_t{t.TrackId}";
         var fullName = $"{fileBase}_full.jpg";
         var cropName = $"{fileBase}_crop.jpg";
+        var plateName = $"{fileBase}_plate.jpg";
 
-        // Save annotated full frame
+        // Save annotated full frame (clamp box cleanly if resolution changed mid-visit)
+        var bx = Math.Clamp(t.Box.X, 0, Math.Max(0, frame.Width - 1));
+        var by = Math.Clamp(t.Box.Y, 0, Math.Max(0, frame.Height - 1));
+        var bw = Math.Clamp(t.Box.Width, 1, Math.Max(1, frame.Width - bx));
+        var bh = Math.Clamp(t.Box.Height, 1, Math.Max(1, frame.Height - by));
         using (var annotated = frame.Clone())
         {
-            var r = new Rect(t.Box.X, t.Box.Y, t.Box.Width, t.Box.Height);
+            var r = new Rect(bx, by, bw, bh);
             Cv2.Rectangle(annotated, r, new Scalar(34, 197, 94), 3);
             var tag = $"{_cameraName} | {t.Label} | {now:HH:mm:ss}";
-            Cv2.Rectangle(annotated, new Rect(0, annotated.Height - 32, annotated.Width, 32), new Scalar(15, 23, 42), -1);
-            Cv2.PutText(annotated, tag, new Point(12, annotated.Height - 10),
+            Cv2.Rectangle(annotated, new Rect(0, Math.Max(0, annotated.Height - 32), annotated.Width, Math.Min(32, annotated.Height)), new Scalar(15, 23, 42), -1);
+            Cv2.PutText(annotated, tag, new Point(12, Math.Max(16, annotated.Height - 10)),
                 HersheyFonts.HersheySimplex, 0.6, Scalar.White, 1, LineTypes.AntiAlias);
             Cv2.ImWrite(Path.Combine(dir, fullName), annotated, new ImageEncodingParam(ImwriteFlags.JpegQuality, 88));
         }
 
-        // Save padded vehicle crop
-        var padX = (int)(t.Box.Width * 0.12);
-        var padY = (int)(t.Box.Height * 0.12);
-        var cx = Math.Max(0, t.Box.X - padX);
-        var cy = Math.Max(0, t.Box.Y - padY);
-        var cw = Math.Min(frame.Width - cx, t.Box.Width + padX * 2);
-        var ch = Math.Min(frame.Height - cy, t.Box.Height + padY * 2);
+        // Save padded vehicle crop & optionally detect/read its number plate
+        var padX = (int)(bw * 0.12);
+        var padY = (int)(bh * 0.12);
+        var cx = Math.Clamp(bx - padX, 0, Math.Max(0, frame.Width - 1));
+        var cy = Math.Clamp(by - padY, 0, Math.Max(0, frame.Height - 1));
+        var cw = Math.Clamp(bw + padX * 2, 0, frame.Width - cx);
+        var ch = Math.Clamp(bh + padY * 2, 0, frame.Height - cy);
+        string plateUrl = "";
+        string plateText = "";
+        double plateConf = 0;
+
         if (cw > 10 && ch > 10)
         {
             using var crop = new Mat(frame, new Rect(cx, cy, cw, ch));
             Cv2.ImWrite(Path.Combine(dir, cropName), crop, new ImageEncodingParam(ImwriteFlags.JpegQuality, 92));
+
+            if (enablePlateOcr)
+            {
+                var pr = _plateService.CaptureAndRead(
+                    crop,
+                    Path.Combine(dir, plateName),
+                    $"/captures/{dateFolder}/{plateName}");
+                plateUrl = pr.PlatePhotoUrl;
+                plateText = pr.PlateText;
+                plateConf = pr.Confidence;
+            }
         }
 
-        return ($"/captures/{dateFolder}/{fullName}", $"/captures/{dateFolder}/{cropName}");
+        return ($"/captures/{dateFolder}/{fullName}", $"/captures/{dateFolder}/{cropName}", plateUrl, plateText, plateConf);
     }
 
     private void DeleteRelativeCapture(string? relativeUrl)

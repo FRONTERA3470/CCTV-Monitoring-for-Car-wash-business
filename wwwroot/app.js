@@ -79,7 +79,7 @@
       const data = await api('/api/status');
       lastStatus = data;
       renderSchedule(data.schedule);
-      renderKpis(data.summary, data.detector);
+      renderKpis(data.summary, data.detector, data.plateDetector);
       renderCameras(data.cameras);
       renderLanHint(data.lanUrls);
 
@@ -110,7 +110,7 @@
     ovBtn.classList.toggle('active-toggle', !!sched.manualOverride);
   }
 
-  function renderKpis(summary, detector) {
+  function renderKpis(summary, detector, plateDetector) {
     $('kpiTotal').textContent = summary.totalVehicles;
     $('kpiStanding').textContent = summary.currentlyStanding;
     $('kpiAvgDwell').textContent = formatDuration(summary.averageDwellSeconds);
@@ -126,6 +126,12 @@
     $('modelStatusText').textContent = detector.yoloModelExists
       ? `${detector.activeEngine} (${(detector.yoloModelBytes / (1024 * 1024)).toFixed(1)} MB)`
       : `Motion fallback active (no ONNX model uploaded)`;
+    if (plateDetector) {
+      const mdl = plateDetector.plateModelExists
+        ? `YOLOv8 plate model (${(plateDetector.plateModelBytes / (1024 * 1024)).toFixed(1)} MB)`
+        : 'Contour fallback';
+      $('plateStatusText').textContent = `${plateDetector.enabled ? 'ON' : 'OFF'} — ${mdl} + ${plateDetector.ocrEngine}`;
+    }
   }
 
   function renderLanHint(urls) {
@@ -249,7 +255,7 @@
     if (!visits.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 9;
+      td.colSpan = 10;
       td.className = 'empty-cell';
       td.textContent = 'No vehicles captured for the selected filters yet.';
       tr.appendChild(td);
@@ -274,6 +280,38 @@
       thumbBtn.addEventListener('click', () => openPhotoLightbox(v));
       tdPhoto.appendChild(thumbBtn);
       tr.appendChild(tdPhoto);
+
+      // Number plate photo + read text right beside vehicle photo
+      const tdPlate = document.createElement('td');
+      const plateWrap = document.createElement('div');
+      plateWrap.className = 'plate-cell';
+      if (v.platePhotoPath) {
+        const pBtn = document.createElement('button');
+        pBtn.type = 'button';
+        pBtn.className = 'plate-thumb-btn';
+        pBtn.title = 'Click to view or edit number plate';
+        const pImg = document.createElement('img');
+        pImg.loading = 'lazy';
+        pImg.src = v.platePhotoPath;
+        pImg.alt = v.licensePlate ? `Plate ${v.licensePlate}` : 'Number plate crop';
+        pBtn.appendChild(pImg);
+        pBtn.addEventListener('click', () => openPhotoLightbox(v));
+        plateWrap.appendChild(pBtn);
+      }
+      const pBadge = document.createElement('span');
+      if (v.licensePlate) {
+        pBadge.className = 'plate-badge';
+        pBadge.textContent = v.licensePlate;
+      } else {
+        pBadge.className = 'plate-badge empty';
+        pBadge.textContent = v.platePhotoPath ? 'Unclear' : '—';
+        pBadge.style.cursor = 'pointer';
+        pBadge.title = 'Click to enter or re-read plate';
+        pBadge.addEventListener('click', () => openPhotoLightbox(v));
+      }
+      plateWrap.appendChild(pBadge);
+      tdPlate.appendChild(plateWrap);
+      tr.appendChild(tdPlate);
 
       const tdCam = document.createElement('td');
       tdCam.textContent = v.cameraName;
@@ -353,6 +391,18 @@
     $('photoTitle').textContent = `${v.cameraName} — ${v.vehicleType} (#${v.Id ?? v.id})`;
     $('photoFullImg').src = v.fullPhotoPath || v.cropPhotoPath || '';
     $('photoCropImg').src = v.cropPhotoPath || v.fullPhotoPath || '';
+    const plateImg = $('photoPlateImg');
+    const plateEmpty = $('photoPlateEmpty');
+    if (v.platePhotoPath) {
+      plateImg.src = v.platePhotoPath + '?t=' + Date.now();
+      plateImg.classList.remove('hidden');
+      plateEmpty.classList.add('hidden');
+    } else {
+      plateImg.src = '';
+      plateImg.classList.add('hidden');
+      plateEmpty.classList.remove('hidden');
+    }
+    $('photoPlateInput').value = v.licensePlate || '';
     $('photoNotesInput').value = v.notes || '';
 
     const meta = $('photoMeta');
@@ -362,6 +412,7 @@
       ['Left', v.exitTime || 'Still standing'],
       ['Standing Time', formatDuration(v.dwellSeconds)],
       ['Status', v.status === 'standing' ? 'Standing' : 'Completed'],
+      ['Number Plate', v.licensePlate || 'Not read'],
       ['Confidence', `${(v.confidence * 100).toFixed(1)}%`]
     ];
     for (const [k, val] of items) {
@@ -413,6 +464,7 @@
     $('detMode').value = cfg.detection.detectorMode;
     $('detConf').value = cfg.detection.confidenceThreshold;
     $('detMinArea').value = cfg.detection.minBoxAreaRatio;
+    $('detEnablePlateOcr').checked = cfg.detection.enablePlateOcr !== false;
 
     renderCameraSettingsList(cfg);
   }
@@ -559,7 +611,8 @@
       detectionFps: Number($('detFps').value) || 2,
       detectorMode: $('detMode').value,
       confidenceThreshold: Number($('detConf').value) || 0.42,
-      minBoxAreaRatio: Number($('detMinArea').value) || 0.04
+      minBoxAreaRatio: Number($('detMinArea').value) || 0.04,
+      enablePlateOcr: $('detEnablePlateOcr').checked
     };
 
     try {
@@ -848,6 +901,61 @@
         else showToast(res.error || 'Could not open folder.');
       } catch (err) {
         showToast('Failed: ' + err.message);
+      }
+    });
+
+    $('uploadPlateModelBtn').addEventListener('click', () => $('plateModelFileInput').click());
+    $('plateModelFileInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('model', file);
+      showToast('Uploading & loading license plate detector…');
+      try {
+        const res = await api('/api/plate-model/upload', { method: 'POST', body: fd });
+        showToast(res.message || 'Plate model loaded!');
+        refreshStatus();
+      } catch (err) {
+        showToast('Upload error: ' + err.message);
+      } finally {
+        e.target.value = '';
+      }
+    });
+
+    $('savePlateBtn').addEventListener('click', async () => {
+      if (!currentLightboxVisit) return;
+      const plate = $('photoPlateInput').value.trim().toUpperCase();
+      try {
+        const res = await api(`/api/visits/${currentLightboxVisit.id}/plate`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licensePlate: plate })
+        });
+        currentLightboxVisit.licensePlate = res.licensePlate || plate;
+        showToast('Number plate saved.');
+        refreshVisits();
+      } catch (err) {
+        showToast('Failed: ' + err.message);
+      }
+    });
+
+    $('rereadPlateBtn').addEventListener('click', async () => {
+      if (!currentLightboxVisit) return;
+      const btn = $('rereadPlateBtn');
+      btn.disabled = true;
+      btn.textContent = 'Reading…';
+      try {
+        const res = await api(`/api/visits/${currentLightboxVisit.id}/reread-plate`, { method: 'POST' });
+        currentLightboxVisit.licensePlate = res.licensePlate || '';
+        currentLightboxVisit.platePhotoPath = res.platePhotoPath || currentLightboxVisit.platePhotoPath;
+        openPhotoLightbox(currentLightboxVisit);
+        showToast(res.licensePlate ? `Detected: ${res.licensePlate}` : 'No clear plate text found.');
+        refreshVisits();
+      } catch (err) {
+        showToast('Re-read failed: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Re-read Plate';
       }
     });
 

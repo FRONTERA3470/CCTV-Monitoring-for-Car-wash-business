@@ -63,6 +63,8 @@ public sealed class DetectionConfig
     public double MinBoxAreaRatio { get; set; } = 0.04;
     /// <summary>Automatically use YOLOv8 ONNX if available, otherwise fall back to Motion/Contour detector.</summary>
     public string DetectorMode { get; set; } = "auto"; // auto | yolo | motion
+    /// <summary>Detect, crop, and OCR vehicle license plates when capturing a vehicle snapshot.</summary>
+    public bool EnablePlateOcr { get; set; } = true;
 }
 
 public sealed class CameraConfig
@@ -119,6 +121,9 @@ public sealed class VehicleVisit
     public string Status { get; set; } = "standing"; // standing | completed
     public string FullPhotoPath { get; set; } = "";
     public string CropPhotoPath { get; set; } = "";
+    public string PlatePhotoPath { get; set; } = "";
+    public string LicensePlate { get; set; } = "";
+    public double PlateConfidence { get; set; }
     public string Notes { get; set; } = "";
 }
 
@@ -193,4 +198,14 @@ public sealed class DetectorStatusDto
     public string YoloModelPath { get; set; } = "";
     public long YoloModelBytes { get; set; }
     public string? YoloError { get; set; }
+}
+
+public sealed class PlateDetectorStatusDto
+{
+    public bool Enabled { get; set; } = true;
+    public string OcrEngine { get; set; } = "";
+    public bool PlateModelExists { get; set; }
+    public string PlateModelPath { get; set; } = "";
+    public long PlateModelBytes { get; set; }
+    public string? Error { get; set; }
 }

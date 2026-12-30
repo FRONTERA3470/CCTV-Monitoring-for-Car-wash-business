@@ -8,6 +8,7 @@ public sealed class CameraManager : IHostedService, IDisposable
     private readonly ScheduleService _scheduleService;
     private readonly VehicleDetector _detector;
     private readonly DatabaseService _db;
+    private readonly LicensePlateService _plateService;
     private readonly Dictionary<string, CameraWorker> _workers = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
 
@@ -15,12 +16,14 @@ public sealed class CameraManager : IHostedService, IDisposable
         ConfigStore configStore,
         ScheduleService scheduleService,
         VehicleDetector detector,
-        DatabaseService db)
+        DatabaseService db,
+        LicensePlateService plateService)
     {
         _configStore = configStore;
         _scheduleService = scheduleService;
         _detector = detector;
         _db = db;
+        _plateService = plateService;
         _configStore.OnConfigChanged += HandleConfigChanged;
     }
 
@@ -61,16 +64,17 @@ public sealed class CameraManager : IHostedService, IDisposable
                 var cam = cfg.Cameras[i];
                 if (_workers.TryGetValue(cam.Id, out var existing))
                 {
-                    var prev = existing.GetStatus();
-                    bool sourceChanged = !string.Equals(prev.SourceType, cam.SourceType, StringComparison.OrdinalIgnoreCase);
+                    // Only restart the live stream when connection settings actually changed.
+                    // Editing schedule, Force Capture, ROI zone, FitMode, or detection tuning
+                    // keeps active RTSP streams & vehicle standing timers running uninterrupted!
+                    var needsRestart = existing.NeedsRestartFor(cam);
                     existing.ApplyConfig(cam, cfg.Detection);
-                    // Restart worker cleanly if source changed or URL may have been updated
-                    if (sourceChanged || cam.SourceType is "rtsp" or "file" or "webcam")
+                    if (needsRestart)
                         existing.Start();
                 }
                 else
                 {
-                    var worker = new CameraWorker(cam, i, _configStore, _scheduleService, _detector, _db);
+                    var worker = new CameraWorker(cam, i, _configStore, _scheduleService, _detector, _db, _plateService);
                     _workers[cam.Id] = worker;
                     worker.Start();
                 }

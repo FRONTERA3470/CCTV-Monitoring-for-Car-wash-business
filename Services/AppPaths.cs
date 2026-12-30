@@ -36,6 +36,14 @@ public static class AppPaths
         {
             File.Copy(seedModel, targetModel, overwrite: false);
         }
+
+        // Seed plate_detector.onnx from install folder if not present yet
+        var targetPlateModel = Path.Combine(ModelsDir, "plate_detector.onnx");
+        var seedPlateModel = Path.Combine(AppDir, "models", "plate_detector.onnx");
+        if (!File.Exists(targetPlateModel) && File.Exists(seedPlateModel) && !SamePath(targetPlateModel, seedPlateModel))
+        {
+            File.Copy(seedPlateModel, targetPlateModel, overwrite: false);
+        }
     }
 
     private static string ResolveUserRoot()

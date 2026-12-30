@@ -86,7 +86,7 @@ public sealed class ConfigStore
         }
 
         cfg.Detection ??= new DetectionConfig();
-        cfg.Detection.DetectionFps = Math.Clamp(cfg.Detection.DetectionFps, 0.5, 8.0);
+        cfg.Detection.DetectionFps = Math.Clamp(cfg.Detection.DetectionFps, 0.1, 8.0);
         cfg.Detection.MinDwellSeconds = Math.Clamp(cfg.Detection.MinDwellSeconds, 1, 300);
         cfg.Detection.ExitTimeoutSeconds = Math.Clamp(cfg.Detection.ExitTimeoutSeconds, 2, 120);
         cfg.Detection.ConfidenceThreshold = Math.Clamp(cfg.Detection.ConfidenceThreshold, 0.15, 0.90);
@@ -108,12 +108,17 @@ public sealed class ConfigStore
             });
         }
 
-        // Ensure unique non-empty IDs for up to 8 cameras
+        // Ensure unique, safe alphanumeric IDs (prevents filename path traversal) for up to 8 cameras
         var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < cfg.Cameras.Count; i++)
         {
             var cam = cfg.Cameras[i];
-            if (string.IsNullOrWhiteSpace(cam.Id) || !usedIds.Add(cam.Id.Trim()))
+            var cleanedId = new string((cam.Id ?? "")
+                .Where(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_' || ch == '-')
+                .Take(32)
+                .ToArray());
+
+            if (string.IsNullOrWhiteSpace(cleanedId) || !usedIds.Add(cleanedId))
             {
                 int n = i + 1;
                 while (!usedIds.Add($"cam{n}")) n++;
@@ -121,7 +126,7 @@ public sealed class ConfigStore
             }
             else
             {
-                cam.Id = cam.Id.Trim();
+                cam.Id = cleanedId;
             }
 
             if (string.IsNullOrWhiteSpace(cam.Name)) cam.Name = $"Bay {i + 1}";

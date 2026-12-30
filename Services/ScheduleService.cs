@@ -13,9 +13,13 @@ public sealed class ScheduleService
         var dayName = now.DayOfWeek.ToString();
 
         var dayAllowed = cfg.ActiveDays.Any(d => string.Equals(d, dayName, StringComparison.OrdinalIgnoreCase));
-        var timeAllowed = start <= end
-            ? currentTime >= start && currentTime < end
-            : currentTime >= start || currentTime < end; // Supports overnight schedules too
+        bool timeAllowed;
+        if (start == end)
+            timeAllowed = true; // Identical start & end means 24-hour active window
+        else if (start < end)
+            timeAllowed = currentTime >= start && currentTime < end;
+        else
+            timeAllowed = currentTime >= start || currentTime < end; // Supports overnight schedules too
 
         var withinSchedule = !cfg.Enabled || (dayAllowed && timeAllowed);
         var isCapturing = withinSchedule || cfg.ManualOverride;
@@ -27,6 +31,8 @@ public sealed class ScheduleService
             reason = "Manual Override ON (outside scheduled hours)";
         else if (!dayAllowed)
             reason = $"Paused — {dayName} is not an active day";
+        else if (start == end)
+            reason = "Active window (24h)";
         else if (withinSchedule)
             reason = $"Active window ({start:HH\\:mm}–{end:HH\\:mm})";
         else
@@ -53,6 +59,7 @@ public sealed class ScheduleService
         ScheduleConfig cfg, DateTime now, TimeOnly start, TimeOnly end, bool withinSchedule)
     {
         if (!cfg.Enabled) return "Always active";
+        if (start == end && withinSchedule) return "24-hour active window";
         if (withinSchedule)
         {
             var stopDt = now.Date.Add(end.ToTimeSpan());

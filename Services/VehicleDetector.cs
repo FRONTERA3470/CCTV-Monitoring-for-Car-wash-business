@@ -70,55 +70,58 @@ public sealed class VehicleDetector : IDisposable
     {
         lock (_sessionLock)
         {
-            try
+            lock (_inferLock)
             {
-                _session?.Dispose();
-                _session = null;
-                _yoloError = null;
-
-                var candidate = File.Exists(_defaultModelPath)
-                    ? _defaultModelPath
-                    : Directory.EnumerateFiles(_modelsDir, "*.onnx").FirstOrDefault();
-
-                if (candidate == null) return false;
-
-                var opts = new Microsoft.ML.OnnxRuntime.SessionOptions
+                try
                 {
-                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-                    IntraOpNumThreads = 2,
-                    InterOpNumThreads = 1
-                };
-                var session = new InferenceSession(candidate, opts);
+                    _session?.Dispose();
+                    _session = null;
+                    _yoloError = null;
 
-                var inputMeta = session.InputMetadata.First();
-                _inputName = inputMeta.Key;
-                var dims = inputMeta.Value.Dimensions;
-                if (dims.Length == 4)
-                {
-                    _inputH = dims[2] > 0 ? dims[2] : 640;
-                    _inputW = dims[3] > 0 ? dims[3] : 640;
+                    var candidate = File.Exists(_defaultModelPath)
+                        ? _defaultModelPath
+                        : Directory.EnumerateFiles(_modelsDir, "*.onnx").FirstOrDefault();
+
+                    if (candidate == null) return false;
+
+                    var opts = new Microsoft.ML.OnnxRuntime.SessionOptions
+                    {
+                        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                        IntraOpNumThreads = 2,
+                        InterOpNumThreads = 1
+                    };
+                    var session = new InferenceSession(candidate, opts);
+
+                    var inputMeta = session.InputMetadata.First();
+                    _inputName = inputMeta.Key;
+                    var dims = inputMeta.Value.Dimensions;
+                    if (dims.Length == 4)
+                    {
+                        _inputH = dims[2] > 0 ? dims[2] : 640;
+                        _inputW = dims[3] > 0 ? dims[3] : 640;
+                    }
+
+                    var outputMeta = session.OutputMetadata.First();
+                    var outDims = outputMeta.Value.Dimensions;
+                    // YOLOv8: [1, 84, 8400] -> dim1 < dim2 (transposed)
+                    // YOLOv5/v8-exported: [1, 8400, 84] -> dim1 > dim2
+                    if (outDims.Length == 3 && outDims[1] > 0 && outDims[2] > 0)
+                        _outputTransposed = outDims[1] < outDims[2];
+
+                    _session = session;
+                    return true;
                 }
-
-                var outputMeta = session.OutputMetadata.First();
-                var outDims = outputMeta.Value.Dimensions;
-                // YOLOv8: [1, 84, 8400] -> dim1 < dim2 (transposed)
-                // YOLOv5/v8-exported: [1, 8400, 84] -> dim1 > dim2
-                if (outDims.Length == 3 && outDims[1] > 0 && outDims[2] > 0)
-                    _outputTransposed = outDims[1] < outDims[2];
-
-                _session = session;
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _yoloError = ex.Message;
-                _session = null;
-                return false;
+                catch (Exception ex)
+                {
+                    _yoloError = ex.Message;
+                    _session = null;
+                    return false;
+                }
             }
         }
     }
 
-    public List<DetectedBox> DetectWithYolo(Mat frame, double confThreshold, double minAreaRatio)
+    public List<DetectedBox>? DetectWithYolo(Mat frame, double confThreshold, double minAreaRatio)
     {
         InferenceSession? session;
         int targetW, targetH;
@@ -135,133 +138,130 @@ public sealed class VehicleDetector : IDisposable
             transposed = _outputTransposed;
         }
 
-        var origW = frame.Width;
-        var origH = frame.Height;
-        var scale = Math.Min((float)targetW / origW, (float)targetH / origH);
-        var newW = (int)Math.Round(origW * scale);
-        var newH = (int)Math.Round(origH * scale);
-        var padX = (targetW - newW) / 2;
-        var padY = (targetH - newH) / 2;
+        // Skip this tick cleanly if another camera or reload holds the ONNX session
+        // (prevents 4-8 cameras from piling up and freezing preview FPS or Stop()).
+        if (!Monitor.TryEnter(_inferLock, 0))
+            return null;
 
-        using var resized = new Mat();
-        Cv2.Resize(frame, resized, new Size(newW, newH), interpolation: InterpolationFlags.Linear);
-
-        using var canvas = new Mat(new Size(targetW, targetH), MatType.CV_8UC3, new Scalar(114, 114, 114));
-        using (var roi = new Mat(canvas, new Rect(padX, padY, newW, newH)))
+        try
         {
-            resized.CopyTo(roi);
-        }
+            // Re-verify under _inferLock so TryLoadYolo/Dispose cannot race with session.Run
+            lock (_sessionLock)
+            {
+                if (_session == null || !ReferenceEquals(_session, session)) return [];
+            }
 
-        using var rgb = new Mat();
-        Cv2.CvtColor(canvas, rgb, ColorConversionCodes.BGR2RGB);
+            var origW = frame.Width;
+            var origH = frame.Height;
+            var scale = Math.Min((float)targetW / origW, (float)targetH / origH);
+            var newW = (int)Math.Round(origW * scale);
+            var newH = (int)Math.Round(origH * scale);
+            var padX = (targetW - newW) / 2;
+            var padY = (targetH - newH) / 2;
 
-        var input = new DenseTensor<float>([1, 3, targetH, targetW]);
-        var planeSize = targetH * targetW;
-        var raw = new byte[planeSize * 3];
-        System.Runtime.InteropServices.Marshal.Copy(rgb.Data, raw, 0, raw.Length);
+            using var resized = new Mat();
+            Cv2.Resize(frame, resized, new Size(newW, newH), interpolation: InterpolationFlags.Linear);
 
-        var buffer = input.Buffer.Span;
-        const float inv255 = 1f / 255f;
-        for (int i = 0; i < planeSize; i++)
-        {
-            var p = i * 3;
-            buffer[i] = raw[p] * inv255;
-            buffer[planeSize + i] = raw[p + 1] * inv255;
-            buffer[planeSize * 2 + i] = raw[p + 2] * inv255;
-        }
+            using var canvas = new Mat(new Size(targetW, targetH), MatType.CV_8UC3, new Scalar(114, 114, 114));
+            using (var roi = new Mat(canvas, new Rect(padX, padY, newW, newH)))
+            {
+                resized.CopyTo(roi);
+            }
 
-        var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(inputName, input) };
-        IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results;
-        lock (_inferLock)
-        {
-            results = session.Run(inputs);
-        }
-        using (results)
-        {
+            using var rgb = new Mat();
+            Cv2.CvtColor(canvas, rgb, ColorConversionCodes.BGR2RGB);
+
+            var input = new DenseTensor<float>([1, 3, targetH, targetW]);
+            var planeSize = targetH * targetW;
+            var raw = new byte[planeSize * 3];
+            System.Runtime.InteropServices.Marshal.Copy(rgb.Data, raw, 0, raw.Length);
+
+            var buffer = input.Buffer.Span;
+            const float inv255 = 1f / 255f;
+            for (int i = 0; i < planeSize; i++)
+            {
+                var p = i * 3;
+                buffer[i] = raw[p] * inv255;
+                buffer[planeSize + i] = raw[p + 1] * inv255;
+                buffer[planeSize * 2 + i] = raw[p + 2] * inv255;
+            }
+
+            var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(inputName, input) };
+            using var results = session.Run(inputs);
             var output = results.First().AsTensor<float>();
-        var dims = output.Dimensions;
+            var dims = output.Dimensions;
 
-        var candidates = new List<DetectedBox>();
-        var frameArea = (double)origW * origH;
+            var candidates = new List<DetectedBox>();
+            var frameArea = (double)origW * origH;
 
-        if (dims.Length == 3 && transposed)
-        {
-            // [1, 4 + numClasses, numBoxes] (YOLOv8)
-            var channels = dims[1];
-            var numBoxes = dims[2];
-            var hasObj = channels == 85; // YOLOv5 style fallback
-            var clsStart = hasObj ? 5 : 4;
-
-            for (int i = 0; i < numBoxes; i++)
+            if (dims.Length == 3 && transposed)
             {
-                float obj = hasObj ? output[0, 4, i] : 1f;
-                if (hasObj && obj < confThreshold) continue;
+                var channels = dims[1];
+                var numBoxes = dims[2];
+                var hasObj = channels == 85;
+                var clsStart = hasObj ? 5 : 4;
 
-                int bestCls = -1;
-                float bestScore = 0f;
-                foreach (var kv in CocoVehicles)
+                for (int i = 0; i < numBoxes; i++)
                 {
-                    var ch = clsStart + kv.Key;
-                    if (ch >= channels) continue;
-                    var score = output[0, ch, i] * obj;
-                    if (score > bestScore)
+                    float obj = hasObj ? output[0, 4, i] : 1f;
+                    if (hasObj && obj < confThreshold) continue;
+
+                    int bestCls = -1;
+                    float bestScore = 0f;
+                    foreach (var kv in CocoVehicles)
                     {
-                        bestScore = score;
-                        bestCls = kv.Key;
+                        var ch = clsStart + kv.Key;
+                        if (ch >= channels) continue;
+                        var score = output[0, ch, i] * obj;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCls = kv.Key;
+                        }
                     }
+
+                    if (bestCls < 0 || bestScore < confThreshold) continue;
+                    AddBox(candidates, output[0, 0, i], output[0, 1, i], output[0, 2, i], output[0, 3, i],
+                        padX, padY, scale, origW, origH, frameArea, minAreaRatio, CocoVehicles[bestCls], bestScore);
                 }
-
-                if (bestCls < 0 || bestScore < confThreshold) continue;
-
-                var cx = output[0, 0, i];
-                var cy = output[0, 1, i];
-                var w = output[0, 2, i];
-                var h = output[0, 3, i];
-
-                AddBox(candidates, cx, cy, w, h, padX, padY, scale, origW, origH, frameArea, minAreaRatio,
-                    CocoVehicles[bestCls], bestScore);
             }
-        }
-        else if (dims.Length == 3 && !transposed)
-        {
-            // [1, numBoxes, 4 + numClasses] (YOLOv5/v8 non-transposed)
-            var numBoxes = dims[1];
-            var channels = dims[2];
-            var hasObj = channels == 85;
-            var clsStart = hasObj ? 5 : 4;
-
-            for (int i = 0; i < numBoxes; i++)
+            else if (dims.Length == 3 && !transposed)
             {
-                float obj = hasObj ? output[0, i, 4] : 1f;
-                if (hasObj && obj < confThreshold) continue;
+                var numBoxes = dims[1];
+                var channels = dims[2];
+                var hasObj = channels == 85;
+                var clsStart = hasObj ? 5 : 4;
 
-                int bestCls = -1;
-                float bestScore = 0f;
-                foreach (var kv in CocoVehicles)
+                for (int i = 0; i < numBoxes; i++)
                 {
-                    var ch = clsStart + kv.Key;
-                    if (ch >= channels) continue;
-                    var score = output[0, i, ch] * obj;
-                    if (score > bestScore)
+                    float obj = hasObj ? output[0, i, 4] : 1f;
+                    if (hasObj && obj < confThreshold) continue;
+
+                    int bestCls = -1;
+                    float bestScore = 0f;
+                    foreach (var kv in CocoVehicles)
                     {
-                        bestScore = score;
-                        bestCls = kv.Key;
+                        var ch = clsStart + kv.Key;
+                        if (ch >= channels) continue;
+                        var score = output[0, i, ch] * obj;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCls = kv.Key;
+                        }
                     }
+
+                    if (bestCls < 0 || bestScore < confThreshold) continue;
+                    AddBox(candidates, output[0, i, 0], output[0, i, 1], output[0, i, 2], output[0, i, 3],
+                        padX, padY, scale, origW, origH, frameArea, minAreaRatio, CocoVehicles[bestCls], bestScore);
                 }
-
-                if (bestCls < 0 || bestScore < confThreshold) continue;
-
-                var cx = output[0, i, 0];
-                var cy = output[0, i, 1];
-                var w = output[0, i, 2];
-                var h = output[0, i, 3];
-
-                AddBox(candidates, cx, cy, w, h, padX, padY, scale, origW, origH, frameArea, minAreaRatio,
-                    CocoVehicles[bestCls], bestScore);
             }
-        }
 
-        return ApplyNms(candidates, 0.45);
+            return ApplyNms(candidates, 0.45);
+        }
+        finally
+        {
+            Monitor.Exit(_inferLock);
         }
     }
 
@@ -357,8 +357,11 @@ public sealed class VehicleDetector : IDisposable
         _disposed = true;
         lock (_sessionLock)
         {
-            _session?.Dispose();
-            _session = null;
+            lock (_inferLock)
+            {
+                _session?.Dispose();
+                _session = null;
+            }
         }
     }
 }

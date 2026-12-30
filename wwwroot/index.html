@@ -100,7 +100,7 @@
           <select id="filterCamera" class="input" aria-label="Filter by camera">
             <option value="all">All Cameras</option>
           </select>
-          <input id="filterSearch" type="search" class="input search-input" placeholder="Search type, notes, time…" aria-label="Search vehicles" />
+          <input id="filterSearch" type="search" class="input search-input" placeholder="Search plate, type, notes…" aria-label="Search vehicles" />
           <button id="openFolderBtn" type="button" class="btn btn-sm btn-outline">Photos Folder</button>
           <button id="exportCsvBtn" type="button" class="btn btn-sm btn-primary">Export CSV</button>
         </div>
@@ -111,6 +111,7 @@
           <thead>
             <tr>
               <th>Photo</th>
+              <th>Number Plate</th>
               <th>Camera / Bay</th>
               <th>Vehicle</th>
               <th>Entered</th>
@@ -123,7 +124,7 @@
           </thead>
           <tbody id="visitsBody">
             <tr>
-              <td colspan="9" class="empty-cell">Waiting for vehicle detections…</td>
+              <td colspan="10" class="empty-cell">Waiting for vehicle detections…</td>
             </tr>
           </tbody>
         </table>
@@ -186,8 +187,8 @@
             </label>
             <label class="field">
               <span>Detection Rate (FPS)</span>
-              <input type="number" id="detFps" class="input" min="0.5" max="8" step="0.5" />
-              <small class="hint">2 FPS recommended for low CPU</small>
+              <input type="number" id="detFps" class="input" min="0.1" max="8" step="0.1" />
+              <small class="hint">0.5–2 FPS recommended for low CPU</small>
             </label>
           </div>
           <div class="grid-3" style="margin-top: 12px;">
@@ -218,6 +219,23 @@
             <div class="model-actions">
               <input type="file" id="modelFileInput" accept=".onnx" class="hidden" />
               <button type="button" id="uploadModelBtn" class="btn btn-sm btn-outline">Upload yolov8n.onnx</button>
+            </div>
+          </div>
+
+          <div class="form-row" style="margin-top: 14px;">
+            <label class="checkbox-label">
+              <input type="checkbox" id="detEnablePlateOcr" />
+              <span>Capture &amp; read vehicle number plate (ANPR / OCR)</span>
+            </label>
+          </div>
+          <div class="model-box" style="margin-top: 6px;">
+            <div>
+              <strong>Number Plate Reader:</strong> <span id="plateStatusText">Checking…</span>
+              <div class="small muted">Runs offline on each captured vehicle snapshot (crops plate image + reads text via Windows OCR).</div>
+            </div>
+            <div class="model-actions">
+              <input type="file" id="plateModelFileInput" accept=".onnx" class="hidden" />
+              <button type="button" id="uploadPlateModelBtn" class="btn btn-sm btn-outline">Upload plate_detector.onnx</button>
             </div>
           </div>
         </fieldset>
@@ -276,7 +294,7 @@
       <button type="button" class="icon-btn" data-close="photoDialog" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body">
-      <div class="photo-compare">
+      <div class="photo-compare photo-compare-3">
         <figure>
           <figcaption>Full Camera Frame</figcaption>
           <img id="photoFullImg" alt="Full frame vehicle capture" />
@@ -285,11 +303,24 @@
           <figcaption>Cropped Vehicle</figcaption>
           <img id="photoCropImg" alt="Cropped vehicle capture" />
         </figure>
+        <figure>
+          <figcaption>Number Plate Crop</figcaption>
+          <img id="photoPlateImg" alt="Cropped number plate" class="plate-preview-img" />
+          <div id="photoPlateEmpty" class="plate-empty hidden">No clear plate crop saved</div>
+        </figure>
       </div>
       <div id="photoMeta" class="photo-meta"></div>
       <div class="notes-row">
         <label class="field" style="flex:1;">
-          <span>Notes (e.g., plate number, wash package, price)</span>
+          <span>Number Plate (edit manually if unclear)</span>
+          <input type="text" id="photoPlateInput" class="input mono plate-edit-input" placeholder="e.g., BR 01 AB 1234" />
+        </label>
+        <button type="button" id="rereadPlateBtn" class="btn btn-outline" style="align-self:flex-end;">Re-read Plate</button>
+        <button type="button" id="savePlateBtn" class="btn btn-primary" style="align-self:flex-end;">Save Plate</button>
+      </div>
+      <div class="notes-row">
+        <label class="field" style="flex:1;">
+          <span>Notes (e.g., wash package, price, customer)</span>
           <input type="text" id="photoNotesInput" class="input" placeholder="Add optional note…" />
         </label>
         <button type="button" id="saveNotesBtn" class="btn btn-primary" style="align-self:flex-end;">Save Note</button>

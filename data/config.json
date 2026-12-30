@@ -1,0 +1,61 @@
+﻿{
+  "schedule": {
+    "enabled": true,
+    "startTime": "08:00",
+    "endTime": "22:00",
+    "activeDays": [
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday",
+      "Sunday"
+    ],
+    "manualOverride": false
+  },
+  "detection": {
+    "detectionFps": 1.5,
+    "minDwellSeconds": 5,
+    "exitTimeoutSeconds": 8,
+    "confidenceThreshold": 0.42,
+    "minBoxAreaRatio": 0.04,
+    "detectorMode": "auto"
+  },
+  "cameras": [
+    {
+      "id": "cam1",
+      "name": "Bay 1",
+      "enabled": true,
+      "sourceType": "demo",
+      "sourceUrl": "",
+      "brandPreset": "generic",
+      "useTcpForRtsp": true,
+      "fitMode": "contain",
+      "roi": {
+        "enabled": true,
+        "x1": 0.14,
+        "y1": 0.24,
+        "x2": 0.86,
+        "y2": 0.88
+      }
+    },
+    {
+      "id": "cam2",
+      "name": "Bay 2",
+      "enabled": true,
+      "sourceType": "demo",
+      "sourceUrl": "",
+      "brandPreset": "generic",
+      "useTcpForRtsp": true,
+      "fitMode": "contain",
+      "roi": {
+        "enabled": true,
+        "x1": 0.14,
+        "y1": 0.24,
+        "x2": 0.86,
+        "y2": 0.88
+      }
+    }
+  ]
+}

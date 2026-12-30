@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CarWash Monitor — CCTV Vehicle &amp; Standing-Time Tracker</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 17h14v-5l-2-5H7l-2 5v5z"/>
+          <circle cx="7.5" cy="17" r="1.5"/>
+          <circle cx="16.5" cy="17" r="1.5"/>
+          <path d="M3 12h18"/>
+        </svg>
+      </div>
+      <div>
+        <h1>CarWash Monitor</h1>
+        <p class="subtitle">CCTV Vehicle &amp; Standing-Time Tracker</p>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <div id="scheduleBadge" class="schedule-badge standby">
+        <span class="dot"></span>
+        <span id="scheduleLabel">Loading…</span>
+      </div>
+      <div class="schedule-meta">
+        <span id="clockText" class="mono">--:--:--</span>
+        <span id="nextTransitionText" class="muted">—</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="overrideBtn" type="button" class="btn btn-outline" title="Capture even outside scheduled hours">
+        Force Capture
+      </button>
+      <button id="scanBtn" type="button" class="btn btn-outline">
+        Find Wi-Fi Cameras
+      </button>
+      <button id="settingsBtn" type="button" class="btn btn-primary">
+        Settings
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Engine / LAN Notice -->
+    <div id="infoBanner" class="info-banner hidden" role="status">
+      <span id="infoBannerText"></span>
+      <button id="dismissBannerBtn" type="button" class="icon-btn" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <!-- Summary KPIs -->
+    <section class="kpi-grid" aria-label="Today's summary">
+      <article class="kpi-card">
+        <span class="kpi-label">Vehicles Today</span>
+        <strong id="kpiTotal" class="kpi-value">0</strong>
+        <span id="kpiDateSub" class="kpi-sub">Today</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Standing Now</span>
+        <strong id="kpiStanding" class="kpi-value accent-green">0</strong>
+        <span class="kpi-sub" id="kpiStandingSub">Across active cameras</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Avg Standing Time</span>
+        <strong id="kpiAvgDwell" class="kpi-value">0s</strong>
+        <span id="kpiCompletedSub" class="kpi-sub">0 completed</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Longest Stay</span>
+        <strong id="kpiLongest" class="kpi-value">0s</strong>
+        <span id="kpiEngineSub" class="kpi-sub">Detector: —</span>
+      </article>
+    </section>
+
+    <!-- Dual Live Camera Feeds -->
+    <section class="cameras-section" aria-label="Live CCTV Cameras">
+      <div class="section-header">
+        <h2>Live Camera Feeds</h2>
+        <span id="lanHint" class="muted small"></span>
+      </div>
+      <div id="cameraGrid" class="camera-grid"></div>
+    </section>
+
+    <!-- Vehicle Log -->
+    <section class="log-section" aria-label="Captured Vehicles Log">
+      <div class="section-header log-header">
+        <div>
+          <h2>Captured Vehicles Log</h2>
+          <p class="muted small">Photos and exact standing duration captured inside active hours</p>
+        </div>
+        <div class="log-controls">
+          <input id="filterDate" type="date" class="input" aria-label="Filter by date" />
+          <button id="allDatesBtn" type="button" class="btn btn-sm btn-outline">All Days</button>
+          <select id="filterCamera" class="input" aria-label="Filter by camera">
+            <option value="all">All Cameras</option>
+          </select>
+          <input id="filterSearch" type="search" class="input search-input" placeholder="Search type, notes, time…" aria-label="Search vehicles" />
+          <button id="openFolderBtn" type="button" class="btn btn-sm btn-outline">Photos Folder</button>
+          <button id="exportCsvBtn" type="button" class="btn btn-sm btn-primary">Export CSV</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Photo</th>
+              <th>Camera / Bay</th>
+              <th>Vehicle</th>
+              <th>Entered</th>
+              <th>Left</th>
+              <th>Standing Time</th>
+              <th>Status</th>
+              <th>Notes</th>
+              <th aria-label="Actions"></th>
+            </tr>
+          </thead>
+          <tbody id="visitsBody">
+            <tr>
+              <td colspan="9" class="empty-cell">Waiting for vehicle detections…</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings Dialog -->
+  <dialog id="settingsDialog" class="modal modal-lg">
+    <form id="settingsForm" method="dialog">
+      <div class="modal-header">
+        <h2>Settings — Cameras, Schedule &amp; Detection</h2>
+        <button type="button" class="icon-btn" data-close="settingsDialog" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <fieldset class="fieldset">
+          <legend>Active Capture Schedule (Daily Hours)</legend>
+          <div class="form-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="schedEnabled" />
+              <span>Only capture vehicles during scheduled hours</span>
+            </label>
+          </div>
+          <div class="grid-3">
+            <label class="field">
+              <span>Start Time (Morning)</span>
+              <input type="time" id="schedStart" class="input" required />
+            </label>
+            <label class="field">
+              <span>End Time (Evening)</span>
+              <input type="time" id="schedEnd" class="input" required />
+            </label>
+            <label class="field checkbox-align">
+              <span class="checkbox-label">
+                <input type="checkbox" id="schedOverride" />
+                <span>Manual Override (capture now)</span>
+              </span>
+            </label>
+          </div>
+          <div class="days-row" id="daysContainer" aria-label="Active days of week"></div>
+        </fieldset>
+
+        <div id="cameraSettingsContainer"></div>
+        <div class="add-cam-row">
+          <button type="button" id="addCameraBtn" class="btn btn-sm btn-outline">+ Add Camera (up to 8)</button>
+        </div>
+
+        <fieldset class="fieldset">
+          <legend>Vehicle Detection &amp; Standing-Time Rules</legend>
+          <div class="grid-3">
+            <label class="field">
+              <span>Min Standing Time (sec)</span>
+              <input type="number" id="detMinDwell" class="input" min="1" max="300" step="1" />
+              <small class="hint">Ignores cars just driving past</small>
+            </label>
+            <label class="field">
+              <span>Exit Grace Timeout (sec)</span>
+              <input type="number" id="detExitTimeout" class="input" min="2" max="120" step="1" />
+              <small class="hint">Keeps visit open if briefly blocked</small>
+            </label>
+            <label class="field">
+              <span>Detection Rate (FPS)</span>
+              <input type="number" id="detFps" class="input" min="0.5" max="8" step="0.5" />
+              <small class="hint">2 FPS recommended for low CPU</small>
+            </label>
+          </div>
+          <div class="grid-3" style="margin-top: 12px;">
+            <label class="field">
+              <span>Detector Engine</span>
+              <select id="detMode" class="input">
+                <option value="auto">Auto (YOLOv8 ONNX if loaded, else Motion)</option>
+                <option value="yolo">YOLOv8 ONNX (best accuracy)</option>
+                <option value="motion">Motion / MOG2 (no model needed)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>YOLO Confidence (0.15–0.90)</span>
+              <input type="number" id="detConf" class="input" min="0.15" max="0.9" step="0.05" />
+            </label>
+            <label class="field">
+              <span>Min Box Area Ratio</span>
+              <input type="number" id="detMinArea" class="input" min="0.005" max="0.5" step="0.005" />
+              <small class="hint">0.04 ignores tiny distant cars</small>
+            </label>
+          </div>
+
+          <div class="model-box">
+            <div>
+              <strong>AI Model Status:</strong> <span id="modelStatusText">Checking…</span>
+              <div class="small muted">Optional: upload a <code>yolov8n.onnx</code> file for deep-learning car/bike/truck detection (great for stationary cars in real CCTV).</div>
+            </div>
+            <div class="model-actions">
+              <input type="file" id="modelFileInput" accept=".onnx" class="hidden" />
+              <button type="button" id="uploadModelBtn" class="btn btn-sm btn-outline">Upload yolov8n.onnx</button>
+            </div>
+          </div>
+        </fieldset>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline" data-close="settingsDialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save &amp; Apply</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Wi-Fi Camera Scanner Dialog -->
+  <dialog id="scanDialog" class="modal modal-md">
+    <div class="modal-header">
+      <h2>Find CCTV Cameras on Same Wi-Fi</h2>
+      <button type="button" class="icon-btn" data-close="scanDialog" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="small muted">Scans your local network for common CCTV ports (RTSP 554/8554, TVT 6036, Hikvision 8000, Dahua/CP Plus 37777, ONVIF 8899).</p>
+      <div id="scanResultBox" class="scan-results">Click “Start Scan” to search your Wi-Fi network.</div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" data-close="scanDialog">Close</button>
+      <button type="button" id="startScanBtn" class="btn btn-primary">Start Scan</button>
+    </div>
+  </dialog>
+
+  <!-- Interactive Wash Bay ROI Zone Editor -->
+  <dialog id="roiDialog" class="modal modal-md">
+    <div class="modal-header">
+      <h2 id="roiTitle">Wash Bay Zone</h2>
+      <button type="button" class="icon-btn" data-close="roiDialog" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="small muted">Click and drag on the image to draw the wash bay area. Only vehicles inside this zone will be counted and photographed.</p>
+      <label class="checkbox-label" style="margin: 8px 0 10px;">
+        <input type="checkbox" id="roiEnabledToggle" />
+        <span>Enable zone filter (ignore passing vehicles outside the bay)</span>
+      </label>
+      <div class="roi-canvas-wrap">
+        <canvas id="roiCanvas" width="800" height="450"></canvas>
+      </div>
+      <div id="roiCoordsText" class="small mono muted" style="margin-top: 6px;"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="roiResetBtn" type="button" class="btn btn-outline">Full Frame</button>
+      <button type="button" class="btn btn-outline" data-close="roiDialog">Cancel</button>
+      <button type="button" id="roiSaveBtn" class="btn btn-primary">Save Zone</button>
+    </div>
+  </dialog>
+
+  <!-- Photo Lightbox Dialog -->
+  <dialog id="photoDialog" class="modal modal-lg">
+    <div class="modal-header">
+      <h2 id="photoTitle">Vehicle Snapshot</h2>
+      <button type="button" class="icon-btn" data-close="photoDialog" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="photo-compare">
+        <figure>
+          <figcaption>Full Camera Frame</figcaption>
+          <img id="photoFullImg" alt="Full frame vehicle capture" />
+        </figure>
+        <figure>
+          <figcaption>Cropped Vehicle</figcaption>
+          <img id="photoCropImg" alt="Cropped vehicle capture" />
+        </figure>
+      </div>
+      <div id="photoMeta" class="photo-meta"></div>
+      <div class="notes-row">
+        <label class="field" style="flex:1;">
+          <span>Notes (e.g., plate number, wash package, price)</span>
+          <input type="text" id="photoNotesInput" class="input" placeholder="Add optional note…" />
+        </label>
+        <button type="button" id="saveNotesBtn" class="btn btn-primary" style="align-self:flex-end;">Save Note</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
